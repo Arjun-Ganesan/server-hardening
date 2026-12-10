@@ -30,7 +30,8 @@ param(
     [ValidateSet('Audit', 'Apply')][string]$Mode = 'Audit',
     [string]$ConfigPath = '',
     [switch]$RotatePasswords,
-    [switch]$ScanFiles,
+    [switch]$ScanFiles,          # kept for old commands; the file scan now always runs
+    [switch]$SkipFileScan,
     [switch]$UpdateApps,
     [switch]$InstallSecurityUpdates,
     [switch]$UpdateDefender,
@@ -91,7 +92,7 @@ function Assert-ProfileInteger {
 
 function Test-LabProfile {
     param($Profile)
-    $lists = @('Administrators','Users','CreateUsers','ResetPasswordAccounts','RemoteDesktopUsers','RequiredServiceNames','DisableServiceNames','RequiredFeatureNames','RemoveFeatureNames','AllowedShareNames','ProtectedApplicationPatterns','ReviewApplicationPatterns','ApplicationPackageIds','AuditSubcategories','MediaExtensions','ReviewExecutableNames')
+    $lists = @('Administrators','Users','CreateUsers','ResetPasswordAccounts','RemoteDesktopUsers','RequiredServiceNames','DisableServiceNames','RequiredFeatureNames','RemoveFeatureNames','AllowedShareNames','ReadOnlyShareNames','ProtectedApplicationPatterns','ReviewApplicationPatterns','ApplicationPackageIds','AuditSubcategories','MediaExtensions','ReviewExecutableNames')
     Assert-ProfileProperties $Profile (@('SchemaVersion','PrimaryAccount','PasswordPolicy','RemoveNonSystemShares','LockAfterSeconds') + $lists) 'Profile'
     Assert-ProfileInteger $Profile.SchemaVersion 'SchemaVersion'
     if ($Profile.SchemaVersion -ne 1) { throw 'Unsupported profile schema.' }
@@ -171,6 +172,10 @@ function Test-LabProfile {
                 throw "Required service $name conflicts with removing feature $feature. Review the service and feature requirements together."
             }
         }
+    }
+    foreach ($name in $Profile.ReadOnlyShareNames) {
+        if ($name -notin $Profile.AllowedShareNames) { throw "ReadOnlyShareNames entry $name must also be listed in AllowedShareNames." }
+        if ($name -in $script:AlwaysKeepShares) { throw "Do not put $name in ReadOnlyShareNames; domain shares keep their own permissions." }
     }
     if (@($Profile.RemoteDesktopUsers).Count -and 'TermService' -notin $Profile.RequiredServiceNames) {
         throw 'RemoteDesktopUsers is filled in but TermService is not in RequiredServiceNames. Add TermService if RDP is a critical service, or empty RemoteDesktopUsers.'
@@ -630,6 +635,11 @@ $($denyLines -join "`r`n")
     $path = Join-Path $script:RunPath 'security-target.inf'
     $inf | Set-Content -LiteralPath $path -Encoding Unicode
     Invoke-Native 'secedit.exe' @('/configure','/db',(Join-Path $script:RunPath 'security-target.sdb'),'/cfg',$path,'/overwrite','/areas','SECURITYPOLICY','USER_RIGHTS','/log',(Join-Path $script:RunPath 'security-apply.log'),'/quiet') | Out-Null
+    # Verify "Access this computer from the network" no longer includes Everyone (answer-key item).
+    $check = Join-Path $script:RunPath 'security-after.inf'
+    Invoke-Native 'secedit.exe' @('/export','/cfg',$check,'/areas','USER_RIGHTS','/quiet') | Out-Null
+    $line = Select-String -LiteralPath $check -Pattern '^SeNetworkLogonRight\s*=' | Select-Object -First 1
+    if ($line -and $line.Line -match '\*S-1-1-0(,|$)') { throw 'Everyone is still allowed to access this computer from the network after applying policy (a domain GPO may override it).' }
 }
 
 function Set-DomainAccountPolicy {
@@ -905,26 +915,326 @@ function Invoke-IisHardening {
     }
 }
 
-function Find-ReviewFiles {
-    $roots = @("$env:SystemDrive\Users", "$env:ProgramData", "$env:SystemRoot\Temp", "$env:SystemDrive\Temp", "$env:SystemDrive\inetpub")
-    $webExtensions = @('.aspx','.asp','.ashx','.asmx','.php','.jsp','.cshtml','.ps1','.bat','.exe')
-    $scanErrors = @()
-    $findings = foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        Get-ChildItem -LiteralPath $root -File -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable +scanErrors |
-            Where-Object {
-                $_.FullName -notlike "$script:BasePath\*" -and (
-                    $_.Extension.ToLowerInvariant() -in $script:Profile.MediaExtensions -or
-                    $_.Name -in $script:Profile.ReviewExecutableNames -or
-                    ($_.FullName -like "$env:SystemDrive\inetpub\*" -and $_.Extension.ToLowerInvariant() -in $webExtensions))
-            } |
-            Select-Object FullName,Length,LastWriteTime,@{n='Reason';e={
-                if ($_.Name -in $script:Profile.ReviewExecutableNames) {'Review executable'}
-                elseif ($_.FullName -like "$env:SystemDrive\inetpub\*") {'Review web content (possible webshell)'}
-                else {'Review media'} }}
+# ---------------------------------------------------------------- shares, Defender, firewall, listeners
+
+# SIDs: Everyone, Authenticated Users, Interactive, Users
+$script:BroadSids = @('S-1-1-0','S-1-5-11','S-1-5-4','S-1-5-32-545')
+# FileSystemRights bits that allow changing content/permissions (plus GENERIC_ALL / GENERIC_WRITE).
+$script:WriteRightsMask = [int64](2 + 4 + 16 + 64 + 256 + 65536 + 262144 + 524288) -bor [int64]0x10000000 -bor [int64]0x40000000
+
+function Test-BroadWriteAce {
+    # True when Everyone/Users/Authenticated Users/Interactive can change the item.
+    param([string]$Path, [switch]$ExplicitOnly)
+    try { $acl = Get-Acl -LiteralPath $Path } catch { return $false }
+    foreach ($rule in $acl.GetAccessRules($true, (-not $ExplicitOnly), [Security.Principal.SecurityIdentifier])) {
+        if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+        if ($rule.IdentityReference.Value -notin $script:BroadSids) { continue }
+        if (([int64]$rule.FileSystemRights -band $script:WriteRightsMask) -ne 0) { return $true }
     }
-    Save-Json 'review-files.json' @($findings)
-    Write-LabWarning "File scan is a filename/extension inventory, not a malware verdict. Unreadable locations: $($scanErrors.Count). Nothing was deleted."
+    return $false
+}
+
+function Invoke-ReadOnlyShareRepair {
+    # README pattern: "share must be available to everyone, only administrators may change it".
+    foreach ($name in $script:Profile.ReadOnlyShareNames) {
+        $share = Get-SmbShare -Name $name -ErrorAction SilentlyContinue
+        if (-not $share) { Write-LabWarning "Read-only share $name does not exist; check the README share name."; continue }
+        $path = $share.Path
+        $access = @(Get-SmbShareAccess -Name $name)
+        $everyoneRead = @($access | Where-Object { $_.AccountName -match '(?i)^everyone$' -and [string]$_.AccessRight -eq 'Read' -and [string]$_.AccessControlType -eq 'Allow' }).Count -eq 1
+        $adminsFull = @($access | Where-Object { $_.AccountName -match '(?i)administrators$' -and [string]$_.AccessRight -eq 'Full' -and [string]$_.AccessControlType -eq 'Allow' }).Count -eq 1
+        if (-not ($everyoneRead -and $adminsFull -and $access.Count -eq 2)) {
+            Invoke-LabChange 'SharePermissions' $name 'Share permissions: Everyone = Read, Administrators = Full; remove every other entry' {
+                foreach ($entry in @(Get-SmbShareAccess -Name $name)) {
+                    if ([string]$entry.AccessControlType -eq 'Deny') { Unblock-SmbShareAccess -Name $name -AccountName $entry.AccountName -Force | Out-Null }
+                    else { Revoke-SmbShareAccess -Name $name -AccountName $entry.AccountName -Force | Out-Null }
+                }
+                Grant-SmbShareAccess -Name $name -AccountName 'Everyone' -AccessRight Read -Force | Out-Null
+                Grant-SmbShareAccess -Name $name -AccountName 'BUILTIN\Administrators' -AccessRight Full -Force | Out-Null
+            }
+        }
+        if (-not (Test-Path -LiteralPath $path)) { Write-LabWarning "Share $name points to missing folder $path."; continue }
+        $needsFix = Test-BroadWriteAce -Path $path
+        if (-not $needsFix) {
+            foreach ($child in Get-ChildItem -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue) {
+                if (Test-BroadWriteAce -Path $child.FullName -ExplicitOnly) { $needsFix = $true; break }
+            }
+        }
+        if ($needsFix) {
+            Invoke-LabChange 'FolderPermissions' $path 'Folder (NTFS) permissions: Users = Read & execute only, Administrators/SYSTEM = Full; reset files inside to inherit' {
+                Invoke-Native 'icacls.exe' @($path, '/inheritance:d') | Out-Null
+                Invoke-Native 'icacls.exe' @($path, '/remove:g', '*S-1-1-0', '*S-1-5-11', '*S-1-5-4', '*S-1-5-32-545') | Out-Null
+                Invoke-Native 'icacls.exe' @($path, '/grant:r', '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX') | Out-Null
+                if (Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
+                    Invoke-Native 'icacls.exe' @((Join-Path $path '*'), '/reset', '/T', '/C', '/Q') | Out-Null
+                }
+                if (Test-BroadWriteAce -Path $path) { throw 'Users/Everyone can still write to the folder after the change.' }
+            }
+        }
+    }
+}
+
+function Invoke-DefenderExclusionCleanup {
+    # Answer-key item: "Windows Defender does not exclude .exe file extensions".
+    if (-not (Get-Command Get-MpPreference -ErrorAction SilentlyContinue)) { return }
+    try { $pref = Get-MpPreference } catch { Write-LabWarning "Cannot read Defender exclusions: $($_.Exception.Message)"; return }
+    $riskyExtensions = @('exe','dll','sys','ps1','psm1','bat','cmd','vbs','vbe','js','jse','wsf','wsh','hta','scr','com','msi','msp','jar','lnk','aspx','asp','ashx','php','jsp','zip','7z','rar','iso','')
+    foreach ($ext in @($pref.ExclusionExtension)) {
+        if (-not $ext -or $ext -like 'N/A*') { continue }
+        $normalized = $ext.Trim().TrimStart('*').TrimStart('.').ToLowerInvariant()
+        if ($normalized -in $riskyExtensions -or $normalized -eq '*') {
+            Invoke-LabChange 'DefenderExclusion' "Extension: $ext" 'Remove dangerous Defender file-extension exclusion' { Remove-MpPreference -ExclusionExtension $ext }
+        } else { Write-LabWarning "Defender excludes extension '$ext'; confirm the README needs it." }
+    }
+    $broadFolders = @($env:SystemDrive, $env:SystemRoot, "$env:SystemRoot\System32", "$env:SystemDrive\Users", $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, "$env:SystemDrive\inetpub", "$env:SystemDrive\inetpub\wwwroot", "$env:SystemDrive\Shares") | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() }
+    foreach ($path in @($pref.ExclusionPath)) {
+        if (-not $path -or $path -like 'N/A*') { continue }
+        if ($path -match '(?i)ccs|cyberpatriot') { continue }
+        $expanded = [Environment]::ExpandEnvironmentVariables($path).TrimEnd('\').ToLowerInvariant()
+        $risky = $expanded -match '^[a-z]:$' -or $expanded -match '\*' -or $expanded -in $broadFolders -or $expanded -match '\\(temp|tmp|downloads|desktop|public|appdata|wwwroot|uploads)(\\|$)'
+        if ($risky) {
+            Invoke-LabChange 'DefenderExclusion' "Path: $path" 'Remove broad/dangerous Defender folder exclusion' { Remove-MpPreference -ExclusionPath $path }
+        } else { Write-LabWarning "Defender excludes path '$path'; confirm the README needs it." }
+    }
+    foreach ($proc in @($pref.ExclusionProcess)) {
+        if (-not $proc -or $proc -like 'N/A*') { continue }
+        if ($proc -match '(?i)ccs|cyberpatriot') { continue }
+        $leaf = ([IO.Path]::GetFileName($proc)).ToLowerInvariant()
+        $risky = $proc -match '\*' -or $leaf -match '^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|msbuild|certutil|bitsadmin|explorer|svchost|w3wp)(\.exe)?$' -or (Test-ToolName $leaf) -or $proc -match '(?i)\\(temp|tmp|downloads|desktop|public|appdata)\\'
+        if ($risky) {
+            Invoke-LabChange 'DefenderExclusion' "Process: $proc" 'Remove dangerous Defender process exclusion' { Remove-MpPreference -ExclusionProcess $proc }
+        } else { Write-LabWarning "Defender excludes process '$proc'; confirm the README needs it." }
+    }
+}
+
+function Invoke-FirewallRuleReview {
+    # Custom (non-Windows) inbound allow rules: leftovers from removed software and unwanted tools.
+    $rules = @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction SilentlyContinue | Where-Object { [string]::IsNullOrEmpty($_.DisplayGroup) -and $_.DisplayName -notmatch '(?i)ccs|cyberpatriot' })
+    $rows = foreach ($rule in $rules) {
+        $program = [string](($rule | Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue).Program)
+        $ports = $rule | Get-NetFirewallPortFilter -ErrorAction SilentlyContinue
+        $expanded = if ($program -and $program -notin @('Any','System')) { [Environment]::ExpandEnvironmentVariables($program) } else { '' }
+        [pscustomobject]@{
+            Name = $rule.Name; DisplayName = $rule.DisplayName; Program = $program
+            ProgramExists = $(if ($expanded) { Test-Path -LiteralPath $expanded } else { $null })
+            Protocol = $(if ($ports) { [string]$ports.Protocol } else { '' }); LocalPort = $(if ($ports) { [string]($ports.LocalPort -join ',') } else { '' })
+        }
+    }
+    Save-Json 'review-firewall-rules.json' @($rows)
+    foreach ($row in @($rows)) {
+        $protected = $false
+        foreach ($pattern in $script:Profile.ProtectedApplicationPatterns) { if ($row.DisplayName -like $pattern) { $protected = $true } }
+        $ruleName = $row.Name
+        $leaf = if ($row.Program) { [IO.Path]::GetFileName($row.Program) } else { '' }
+        if ($row.ProgramExists -eq $false) {
+            Invoke-LabChange 'FirewallLeftoverRule' $row.DisplayName "Disable inbound allow rule for a program that no longer exists ($($row.Program))" { Disable-NetFirewallRule -Name $ruleName }
+        } elseif (-not $protected -and ((Test-ToolName $row.DisplayName) -or ($leaf -and (Test-ToolName $leaf)))) {
+            Invoke-LabChange 'FirewallUnwantedRule' $row.DisplayName 'Disable inbound allow rule for unwanted remote-access/file-server/hacking software' { Disable-NetFirewallRule -Name $ruleName }
+        } else {
+            Write-LabWarning "Custom inbound firewall allow rule '$($row.DisplayName)' (program: $($row.Program); port: $($row.LocalPort)). Disable it unless the README needs it."
+        }
+    }
+}
+
+function Save-ListenerReview {
+    # Lists every listening TCP port owned by something that is not a Windows component (HFS, netcat, TeamViewer...).
+    $cache = @{}
+    $rows = foreach ($c in @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)) {
+        $procId = [int]$c.OwningProcess
+        if (-not $cache.ContainsKey($procId)) { $cache[$procId] = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue }
+        $p = $cache[$procId]
+        [pscustomobject]@{ Port = $c.LocalPort; Address = $c.LocalAddress; ProcessId = $procId; Process = $(if ($p) { $p.Name } else { '' }); Path = $(if ($p) { [string]$p.ExecutablePath } else { '' }); CommandLine = $(if ($p) { [string]$p.CommandLine } else { '' }) }
+    }
+    $rows = @($rows | Sort-Object Port, ProcessId -Unique)
+    Save-Json 'review-listeners.json' $rows
+    foreach ($row in $rows) {
+        if ($row.ProcessId -in @(0, 4)) { continue }
+        if ($row.Path -and $row.Path -like "$env:SystemRoot\*") { continue }
+        if ($row.Path -match '(?i)ccs|cyberpatriot') { continue }
+        $label = if ((Test-ToolName $row.Process) -or (Test-ToolName ([string]$row.Path))) { 'UNWANTED software' } else { 'non-Windows program' }
+        Write-LabWarning "Port $($row.Port) is open by $label $($row.Process) (PID $($row.ProcessId), $($row.Path)). Remove it unless the README needs it: Stop-Process -Id $($row.ProcessId) -Force, delete the program, then check tasks/services/startup for whatever starts it."
+    }
+}
+
+# ---------------------------------------------------------------- suspicious file search
+
+# Keyword lists for hacking tools, remote-access tools, file servers, games and archives of them.
+$script:ToolKeywordsLong = @('sharphound','bloodhound','mimikatz','lazagne','rubeus','kerbrute','crackmapexec','netexec','impacket','hashcat','ophcrack','johntheripper','zenmap','netcat','nc64','wireshark','tshark','npcap','winpcap','brutus','angryip','ipscan','advanced_ip_scanner','advancedipscanner','metasploit','meterpreter','msfvenom','psexec','pwdump','fgdump','procdump','keylog','teamviewer','anydesk','ultravnc','tightvnc','realvnc','ammyy','radmin','screenconnect','httpfileserver','bittorrent','utorrent','qbittorrent','torrent','ccleaner','pinball','minesweeper','solitaire','freeciv','ettercap','aircrack','cheatengine','nirsoft','mailpassview','webbrowserpassview','chromepass','powersploit','cobaltstrike','reverse_shell','revshell','webshell')
+$script:ToolKeywordsExact = @('nmap','ncat','nc','hfs','cain','john','hydra','medusa','responder','sqlmap','nikto','burp','socat','chisel','ngrok')
+
+function Test-ToolName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $lower = $Name.ToLowerInvariant()
+    $compact = $lower -replace '[^a-z0-9]', ''
+    $tokens = @($lower -split '[^a-z0-9]+' | Where-Object { $_ })
+    foreach ($k in $script:ToolKeywordsLong) {
+        if ($compact.Contains(($k -replace '[^a-z0-9]', ''))) { return $true }
+    }
+    foreach ($t in $tokens) { if ($t -in $script:ToolKeywordsExact) { return $true } }
+    return $false
+}
+
+function Test-ProtectedName {
+    param([string]$Name)
+    foreach ($pattern in $script:Profile.ProtectedApplicationPatterns) {
+        $bare = $pattern.Trim('*')
+        if ($bare -and $Name -like "*$bare*") { return $true }
+    }
+    return $false
+}
+
+function Get-ScanItems {
+    # Walks folders without following junctions; skips Windows/system folders.
+    param([string[]]$Roots)
+    $stack = New-Object 'System.Collections.Generic.Stack[string]'
+    foreach ($r in $Roots) { if ($r -and (Test-Path -LiteralPath $r)) { $stack.Push($r) } }
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        try { $entries = ([IO.DirectoryInfo]$dir).GetFileSystemInfos() } catch { $script:ScanErrors++; continue }
+        foreach ($e in $entries) {
+            if (($e.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+                if (($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                if (Test-SkipScanFolder $e.FullName $e.Name $dir) { continue }
+                $stack.Push($e.FullName)
+            }
+            $e
+        }
+    }
+}
+
+function Test-SkipScanFolder {
+    param([string]$FullName, [string]$Name, [string]$Parent)
+    $full = $FullName.TrimEnd('\') + '\'
+    if ($full.StartsWith("$env:SystemRoot\Temp\", [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    foreach ($prefix in $script:ScanSkipPrefixes) { if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    $parentLower = $Parent.TrimEnd('\').ToLowerInvariant()
+    if ($parentLower -in $script:ProgramFilesLower) {
+        if ($Name -match '^(Windows|Microsoft|Common Files$|Internet Explorer$|Reference Assemblies$|ModifiableWindowsApps$|WindowsApps$|dotnet$|MSBuild$)') { return $true }
+    }
+    if ($FullName -match '(?i)\\AppData\\Local\\(Microsoft|Packages|Google\\Chrome\\User Data|Mozilla)$' -or $FullName -match '(?i)\\AppData\\Roaming\\Microsoft\\(Windows\\Recent|Crypto|Protect|SystemCertificates)$') { return $true }
+    return $false
+}
+
+function Find-ReviewFiles {
+    $script:ScanErrors = 0
+    $drives = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | ForEach-Object { $_.DeviceID + '\' })
+    if (-not $drives.Count) { $drives = @("$env:SystemDrive\") }
+    $sys = $env:SystemDrive
+    $script:ProgramFilesLower = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() }
+    $script:ScanSkipPrefixes = @(
+        "$env:SystemRoot\", "$sys\`$Recycle.Bin\", "$sys\System Volume Information\", "$sys\Recovery\", "$sys\Windows.old\", "$sys\`$WinREAgent\", "$sys\Config.Msi\",
+        "$env:ProgramData\Microsoft\", "$env:ProgramData\Package Cache\", "$env:ProgramData\Packages\", "$env:ProgramData\USOShared\", "$env:ProgramData\USOPrivate\",
+        "$env:ProgramData\regid.1991-06.com.microsoft\", "$env:ProgramData\WindowsServerHardeningLab\", "$env:ProgramData\Windows11HardeningLab\", "$sys\inetpub\custerr\", "$sys\inetpub\history\", "$sys\inetpub\temp\"
+    )
+    if ($PSScriptRoot) { $script:ScanSkipPrefixes += ($PSScriptRoot.TrimEnd('\') + '\') }   # this repository (README mentions passwords)
+    $roots = @($drives) + @("$env:SystemRoot\Temp")
+    $media = @($script:Profile.MediaExtensions)
+    $archives = @('.zip','.7z','.rar','.tar','.gz','.tgz','.bz2','.xz','.cab','.iso')
+    $textExt = @('.txt','.csv','.ini','.xml','.json','.cfg','.conf','.config','.log','.md','.bak','.old','.ps1','.bat','.cmd','.vbs','.kdbx','.rdp')
+    $execExt = @('.exe','.dll','.bat','.cmd','.ps1','.vbs','.vbe','.js','.jse','.wsf','.hta','.scr','.jar','.msi','.com','.pif','.lnk')
+    $webExt = @('.aspx','.asp','.ashx','.asmx','.ascx','.cshtml','.vbhtml','.php','.phtml','.jsp','.jspx','.cfm','.pl','.cgi','.config','.exe','.dll','.ps1','.bat')
+    $passwordPattern = '(?i)pass(word|wd|phrase)?\s*[:=,;\t]|\bpwd\s*[:=]|\bcredential|\bpassword\b'
+    $webShellPattern = '(?i)Process\.Start|ProcessStartInfo|System\.Diagnostics\.Process|cmd(\.exe)?\s*/c|powershell(\.exe)?\s+-|WScript\.Shell|Shell\.Application|\beval\s*\(|\bExecute(Global)?\s*\(|shell_exec|passthru|proc_open|\bsystem\s*\(|base64_decode|FromBase64String|Assembly\.Load|Request\.(Form|QueryString|Params|Item)\s*[\[\(]\s*"(cmd|c|exec|command|run|x)"'
+    $dataPattern = '(?i)^[a-z]:\\(Users\\[^\\]+\\(Desktop|Downloads|Documents|Music|Videos|Pictures|Favorites|OneDrive)|Users\\Public|Shares|inetpub|ProgramData|Temp|Tmp|Backup|Windows\\Temp)'
+    $userAppData = '(?i)\\AppData\\'
+    $startup = '(?i)\\Start Menu\\Programs\\Startup\\'
+    $standardTop = @('users','program files','program files (x86)','programdata','windows','inetpub','perflogs')
+
+    $flaggedDirs = New-Object 'System.Collections.Generic.List[string]'
+    $findings = New-Object 'System.Collections.Generic.List[object]'
+    function Add-Finding([int]$Priority, [string]$Category, [string]$Reason, $Item) {
+        $findings.Add([pscustomobject]@{ Priority=$Priority; Category=$Category; Reason=$Reason; FullName=$Item.FullName; Length=$(if ($Item -is [IO.FileInfo]) { $Item.Length } else { $null }); LastWriteTime=$Item.LastWriteTime.ToString('yyyy-MM-dd HH:mm') })
+    }
+    function Read-Head([string]$Path, [int64]$Length) {
+        if ($Length -gt 2MB) { return '' }
+        try { return [IO.File]::ReadAllText($Path) } catch { return '' }
+    }
+
+    foreach ($item in Get-ScanItems -Roots $roots) {
+        $full = $item.FullName
+        if (@($flaggedDirs | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
+        $name = $item.Name
+        $isDir = $item -is [IO.DirectoryInfo]
+        $protectedName = Test-ProtectedName $name
+        $inInetpub = $full -like "$sys\inetpub\*"
+        $inAppData = $full -match $userAppData
+        $inProgramFiles = @($script:ProgramFilesLower | Where-Object { $full.ToLowerInvariant().StartsWith($_ + '\') }).Count -gt 0
+        $topLevel = ($full.Substring(3) -split '\\')[0].ToLowerInvariant()
+        $nonStandardTop = $full.Length -gt 3 -and $topLevel -notin $standardTop
+        $isDataLocation = ($full -match $dataPattern) -or $nonStandardTop -or ($full -match $startup)
+
+        if ($isDir) {
+            if (-not $protectedName -and (Test-ToolName $name)) {
+                Add-Finding 2 'Unwanted software / hacking tool' 'Folder name matches a hacking tool, remote-access tool, file server or game' $item
+                $flaggedDirs.Add($full.TrimEnd('\') + '\')
+            }
+            continue
+        }
+        $ext = $item.Extension.ToLowerInvariant()
+
+        if ($inInetpub -and $ext -in $webExt) {
+            $content = Read-Head $full $item.Length
+            $m = [regex]::Match($content, $webShellPattern)
+            if ($m.Success) { Add-Finding 1 'Malware (web shell)' "LIKELY web shell: contains '$($m.Value)'" $item; continue }
+            if ($full -match '(?i)\\uploads?\\' -and $ext -ne '.config') { Add-Finding 1 'Malware (web shell)' 'LIKELY web shell: server-side script inside an upload folder' $item; continue }
+            if ($ext -in @('.exe','.dll','.ps1','.bat') -and $full -notmatch '(?i)\\bin\\[^\\]+\.dll$') { Add-Finding 2 'Malware (web shell)' 'Executable/script inside the website folder' $item; continue }
+            Add-Finding 6 'Website file' 'Website page - probably legitimate; open it if unsure' $item
+            continue
+        }
+        if ($ext -in $media) {
+            if (-not $inProgramFiles) { Add-Finding 4 'Prohibited file (media)' 'Media file' $item }
+            continue
+        }
+        if (-not $protectedName -and ($name -in $script:Profile.ReviewExecutableNames -or (Test-ToolName $name))) {
+            if ($ext -in $archives) { Add-Finding 2 'Prohibited file (tool archive)' 'Archive whose name matches a hacking tool (for example SharpHound/BloodHound)' $item }
+            else { Add-Finding 2 'Unwanted software / hacking tool' 'File name matches a hacking tool, remote-access tool, file server or game' $item }
+            continue
+        }
+        if ($ext -in $archives -and -not $inProgramFiles -and -not $inAppData) {
+            $hit = ''
+            if ($ext -eq '.zip' -and $item.Length -lt 500MB) {
+                try {
+                    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+                    $zip = [IO.Compression.ZipFile]::OpenRead($full)
+                    try {
+                        $entryNames = @($zip.Entries | ForEach-Object { $_.FullName })
+                        $toolEntry = @($entryNames | Where-Object { Test-ToolName ([IO.Path]::GetFileName($_)) }) | Select-Object -First 1
+                        if ($toolEntry) { $hit = "contains $toolEntry" }
+                        elseif (@($entryNames | Where-Object { $_ -match '(?i)_(users|computers|groups|domains|gpos|ous|containers)\.json$' }).Count -ge 2) { $hit = 'contains SharpHound/BloodHound AD collection data' }
+                        elseif (@($entryNames | Where-Object { [IO.Path]::GetExtension($_).ToLowerInvariant() -in $media }).Count) { $hit = 'contains media files' }
+                    } finally { $zip.Dispose() }
+                } catch { }
+            }
+            if ($hit) { Add-Finding 2 'Prohibited file (tool archive)' "Archive $hit" $item }
+            elseif ($isDataLocation) { Add-Finding 5 'Archive' 'Archive in a user/share/data folder - open it and check what is inside' $item }
+            continue
+        }
+        if ($ext -in $textExt -and $isDataLocation -and -not $inProgramFiles -and -not $inAppData -and $item.Length -gt 0) {
+            $content = Read-Head $full $item.Length
+            if ($content -and [regex]::IsMatch($content, $passwordPattern)) { Add-Finding 3 'Prohibited file (passwords)' 'Plain-text file that mentions passwords/credentials' $item; continue }
+        }
+        if ($ext -in $execExt -and $isDataLocation -and -not $inProgramFiles -and ($full -notmatch $userAppData -or $full -match $startup -or $full -match '(?i)\\AppData\\Local\\Temp\\')) {
+            if ($ext -eq '.lnk' -and $full -notmatch $startup) { continue }
+            Add-Finding 4 'Program/script in an unusual place' 'Executable or script outside Program Files (Downloads/Desktop/Temp/ProgramData/Startup or a custom folder)' $item
+        }
+    }
+
+    $sorted = @($findings | Sort-Object Priority, Category, FullName)
+    Save-Json 'review-files.json' $sorted
+    $report = New-Object 'System.Collections.Generic.List[string]'
+    $report.Add('Suspicious file review - nothing was deleted. Priority 1 = act first. Check forensics questions before deleting anything.')
+    foreach ($group in ($sorted | Group-Object Category | Sort-Object { ($_.Group | Measure-Object Priority -Minimum).Minimum })) {
+        $report.Add('')
+        $report.Add("=== $($group.Name) ($($group.Count)) ===")
+        foreach ($f in $group.Group) { $report.Add("[P$($f.Priority)] $($f.FullName)   <- $($f.Reason)") }
+    }
+    $report | Set-Content -LiteralPath (Join-Path $script:RunPath 'review-files.txt') -Encoding UTF8
+    Write-Host ''
+    Write-Host '==== Suspicious files (full list: review-files.txt) ====' -ForegroundColor Yellow
+    foreach ($f in @($sorted | Where-Object { $_.Priority -le 3 })) { Write-Host "[P$($f.Priority)] $($f.Category): $($f.FullName)" -ForegroundColor Yellow }
+    foreach ($group in ($sorted | Where-Object { $_.Priority -gt 3 } | Group-Object Category)) { Write-Host "  $($group.Count) x $($group.Name) (see review-files.txt)" -ForegroundColor Yellow }
+    Write-LabWarning "File scan found $($sorted.Count) item(s) to review ($(@($sorted | Where-Object Priority -le 3).Count) high priority). Open review-files.txt in the report folder. Nothing was deleted. Unreadable folders: $($script:ScanErrors)."
 }
 
 function Install-LabSecurityUpdates {
@@ -1049,7 +1359,7 @@ try {
         ScriptSHA256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
         ProfileSHA256=(Get-FileHash -LiteralPath $ConfigPath -Algorithm SHA256).Hash
         AdvancedAuditModuleSHA256=$(if ($AdvancedAudit) {(Get-FileHash -LiteralPath $advancedAuditModule -Algorithm SHA256).Hash} else {$null})
-        Options=[pscustomobject]@{Mode=$Mode;WhatIf=[bool]$WhatIfPreference;RotatePasswords=[bool]$RotatePasswords;ScanFiles=[bool]$ScanFiles;UpdateApps=[bool]$UpdateApps;InstallSecurityUpdates=[bool]$InstallSecurityUpdates;UpdateDefender=[bool]$UpdateDefender;QuickScan=[bool]$QuickScan;AdvancedAudit=[bool]$AdvancedAudit}
+        Options=[pscustomobject]@{Mode=$Mode;WhatIf=[bool]$WhatIfPreference;RotatePasswords=[bool]$RotatePasswords;ScanFiles=(-not [bool]$SkipFileScan);UpdateApps=[bool]$UpdateApps;InstallSecurityUpdates=[bool]$InstallSecurityUpdates;UpdateDefender=[bool]$UpdateDefender;QuickScan=[bool]$QuickScan;AdvancedAudit=[bool]$AdvancedAudit}
     })
     Save-Inventory 'before'
     Save-Json 'applications.json' @(Get-ApplicationInventory)
@@ -1092,6 +1402,9 @@ try {
         foreach ($pattern in $rulePatterns) { if ($rule.Name -like $pattern) { $disable = $true } }
         if ($disable -and $rule.DisplayName -notmatch '(?i)ccs|cyberpatriot') { Invoke-LabChange 'FirewallRule' $rule.Name 'Disable unnecessary inbound management/discovery/sharing rule' { Disable-NetFirewallRule -Name $rule.Name } }
     }
+
+    Invoke-FirewallRuleReview
+    Save-ListenerReview
 
     # --- auditing
     $auditList = @($script:Profile.AuditSubcategories)
@@ -1144,7 +1457,8 @@ try {
             Invoke-LabChange 'RemoveShare' $share.Name 'Remove unauthorized non-system share; keep files, system shares and SYSVOL/NETLOGON' { Remove-SmbShare -Name $share.Name -Force }
         }
     }
-    foreach ($share in Get-SmbShare | Where-Object { -not $_.Special }) {
+    Invoke-ReadOnlyShareRepair
+    foreach ($share in Get-SmbShare | Where-Object { -not $_.Special -and $_.Name -notin $script:Profile.ReadOnlyShareNames }) {
         $everyoneFull = @(Get-SmbShareAccess -Name $share.Name | Where-Object { $_.AccountName -match '(?i)^everyone$' -and [string]$_.AccessRight -eq 'Full' -and [string]$_.AccessControlType -eq 'Allow' })
         if ($everyoneFull.Count) { Write-LabWarning "Share $($share.Name) grants Everyone Full Control; review share and NTFS permissions." }
     }
@@ -1164,6 +1478,7 @@ try {
         Invoke-LabChange 'Defender' 'Microsoft Defender' 'Enable realtime, behavior, downloaded-file, script and archive protection; block potentially unwanted apps' {
             Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -DisableArchiveScanning $false -PUAProtection Enabled
         }
+        Invoke-DefenderExclusionCleanup
         if ($UpdateDefender) { Invoke-LabChange 'DefenderUpdate' 'Signatures' 'Update Microsoft Defender definitions' { Update-MpSignature } }
         if ($QuickScan) { Invoke-LabChange 'DefenderScan' 'Quick scan' 'Run Defender quick scan; its configured remediation may quarantine detections' { Start-MpScan -ScanType QuickScan } }
     } else {
@@ -1179,7 +1494,7 @@ try {
         }
     }
     if ($InstallSecurityUpdates) { Invoke-LabChange 'WindowsUpdates' 'Windows Update Agent' 'Install only classified security/critical/definition updates; exclude feature/preview builds; never reboot' { Install-LabSecurityUpdates } }
-    if ($ScanFiles) { Find-ReviewFiles }
+    if (-not $SkipFileScan) { Find-ReviewFiles }
 
     # --- accessibility backdoor evidence (never overwritten)
     $accessibility = foreach ($exe in @('sethc.exe','utilman.exe','osk.exe','Narrator.exe','Magnify.exe')) {

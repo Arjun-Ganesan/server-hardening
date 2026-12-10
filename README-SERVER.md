@@ -13,11 +13,12 @@
    - `RemoteDesktopUsers`: only if RDP is critical (`TermService` must be listed too).
    - `RemoveFeatureNames`: names from `Get-WindowsFeature`. Take out `Web-Server` / `Web-Ftp-Server` if IIS or FTP is critical. The script will also refuse a conflicting combination.
    - `AllowedShareNames`: shares the README needs. SYSVOL, NETLOGON and the `$` admin shares are always kept.
+   - `ReadOnlyShareNames`: shares from `AllowedShareNames` that "everyone can read but only administrators can change" (for example `Handbook`). The script sets the share to Everyone = Read / Administrators = Full and the folder to Users = Read & execute only.
 3. Run as an authorized admin at the VM console in **Windows PowerShell 5.1 as Administrator**.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-WindowsServerLabHardening.ps1 -Mode Audit -ScanFiles
-# read changes.json / warnings.json in the printed report folder, then:
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-WindowsServerLabHardening.ps1 -Mode Audit
+# read review-files.txt, changes.json and warnings.json in the printed report folder, then:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Invoke-WindowsServerLabHardening.ps1 -Mode Apply
 ```
 
@@ -39,3 +40,16 @@ Optional flags are the same as the Windows 11 script: `-RotatePasswords -UpdateD
 | Other | IE Enhanced Security Configuration on, SMB1 off, SMB signing + encryption, firewall, auditing (extra DS/Kerberos audits on a DC), Defender, file/webshell scan of `C:\inetpub`, accessibility-backdoor report, `gpupdate /force` | same |
 
 It does **not** automatically: delete files or apps, remove unknown GPOs, remove nested groups, require FTP SSL (that needs a certificate), or restart the server. Those are listed in `warnings.json` to check by hand.
+
+## Added after the Round 2 answer key
+
+| Answer-key item | What the script does now |
+| --- | --- |
+| Handbook SMB share permissions | `ReadOnlyShareNames`: share = Everyone Read / Administrators Full; folder = Users Read & execute, files inside reset to inherit |
+| Everyone may not access this computer from the network | Already set by the local policy step; now re-checked after applying, and reported as a failure if Everyone is still there |
+| Windows Defender does not exclude .exe | Removes Defender exclusions for executable/script extensions, whole drives, Windows/Users/Temp/Downloads/web folders and shell processes; other exclusions are reported |
+| Removed HFS / TeamViewer (leftovers) | Disables custom inbound firewall allow rules for programs that no longer exist or are unwanted tools; reports every other custom allow rule (`review-firewall-rules.json`) |
+| Unknown listening ports (HFS on 8080, netcat) | `review-listeners.json` + a warning for every port opened by a non-Windows program |
+| WinRM / "no centralized management tools" | `WinRM` added to `DisableServiceNames` in the config |
+| SMB 1.x | Disabled through SMB settings; `FS-SMB1` was taken out of `RemoveFeatureNames` because removing the feature hung for an hour |
+| Media, SharpHound archive, password text file, ASPX web shell, Hashcat/HFS/Pinball | The file scan (now on by default; `-SkipFileScan` turns it off) walks every fixed drive except Windows system folders and writes **`review-files.txt`**, highest priority first: likely web shells (dangerous code or scripts in an `uploads` folder), hacking/remote-access tools and games by name (including folders and zip contents, such as SharpHound/BloodHound data), plain-text files mentioning passwords, media files, archives and programs/scripts in unusual places. Nothing is deleted automatically. |
