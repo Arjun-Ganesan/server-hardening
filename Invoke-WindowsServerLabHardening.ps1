@@ -59,6 +59,22 @@ $script:ProtectedFeatures = @('AD-Domain-Services','GPMC','RSAT-AD-Tools','RSAT-
 $script:AlwaysKeepShares = @('SYSVOL','NETLOGON','CertEnroll')
 # Longest time one role/feature removal may take before the script moves on.
 $script:FeatureTimeoutSeconds = 600
+# Set-StrictMode refuses to read a variable that was never set, so every shared variable starts here.
+$script:SidClassCache = @{}
+$script:WindowsPass = $false
+$script:WindowsSkipPrefixes = @()
+$script:ScanSkipPrefixes = @()
+$script:ProgramFilesLower = @()
+$script:ScanErrors = 0
+
+function Get-OptionalProperty {
+    # Reads a property that may be missing (strict mode throws on missing properties).
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($prop) { return $prop.Value }
+    return $null
+}
 
 function Resolve-LabConfigPath {
     param([string]$Path, [string]$ScriptDirectory)
@@ -392,6 +408,11 @@ function New-RegistryPlan {
         @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer','NoAutorun',1),
         @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer','NoAutoplayfornonVolume',1),
         @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\System','EnableSmartScreen',1),
+        # Policies that switch Microsoft Defender off (0 = Defender allowed to run)
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender','DisableAntiSpyware',0),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender','DisableAntiVirus',0),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableRealtimeMonitoring',0),
+        @('HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection','DisableBehaviorMonitoring',0),
         @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging','EnableScriptBlockLogging',1),
         @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ModuleLogging','EnableModuleLogging',1),
         @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU','NoAutoUpdate',0),
@@ -838,7 +859,6 @@ function Invoke-DomainAccountHardening {
 function Get-SidObjectClass {
     # Returns 'user', 'group', 'computer' or '' for a domain SID.
     param([string]$Sid)
-    if (-not $script:SidClassCache) { $script:SidClassCache = @{} }
     if ($script:SidClassCache.ContainsKey($Sid)) { return $script:SidClassCache[$Sid] }
     $class = ''
     try { $obj = Get-ADObject -Filter "objectSid -eq '$Sid'" -ErrorAction Stop | Select-Object -First 1; if ($obj) { $class = [string]$obj.ObjectClass } } catch { }
@@ -879,7 +899,7 @@ function Invoke-DomainRootAclCleanup {
             }
         }
     }
-    Save-Json 'review-domain-acl.json' @($rows)
+    Save-Json 'review-domain-acl.json' $rows.ToArray()
 }
 
 function Invoke-PreWindows2000Cleanup {
@@ -921,7 +941,7 @@ function Invoke-DomainObjectCleanup {
     }
     foreach ($dc in @(Get-ADDomainController -Filter * -ErrorAction SilentlyContinue)) {
         $computer = Get-ADComputer -Identity $dc.ComputerObjectDN -Properties 'msDS-AllowedToActOnBehalfOfOtherIdentity' -ErrorAction SilentlyContinue
-        if ($computer -and $computer.'msDS-AllowedToActOnBehalfOfOtherIdentity') {
+        if ($computer -and (Get-OptionalProperty $computer 'msDS-AllowedToActOnBehalfOfOtherIdentity')) {
             $cdn = $computer.DistinguishedName
             Invoke-LabChange 'DcDelegation' $computer.Name 'Clear resource-based delegation on the domain controller (lets another account impersonate admins to it)' { Set-ADComputer -Identity $cdn -Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity' }
         }
@@ -939,7 +959,9 @@ function Invoke-DomainObjectCleanup {
     }
     foreach ($groupSid in @("$($script:DomainSid)-512", 'S-1-5-32-544', "$($script:DomainSid)-519", "$($script:DomainSid)-518")) {
         try {
+            $direct = @(Get-ADGroupMember -Identity $groupSid -ErrorAction Stop | ForEach-Object { $_.SID.Value })
             foreach ($m in Get-ADGroupMember -Identity $groupSid -Recursive -ErrorAction Stop) {
+                if ($m.SID.Value -in $direct) { continue }   # direct members are handled by the privileged-group cleanup
                 if ($m.objectClass -eq 'user' -and $m.SamAccountName -notin $script:Profile.Administrators -and $m.SID.Value -notmatch '-500$') {
                     Write-LabWarning "$($m.SamAccountName) is an administrator through a NESTED group in $groupSid. Remove that nested group membership in AD Users and Computers."
                 }
@@ -969,7 +991,7 @@ function Save-DomainReview {
         $results | Set-Content -LiteralPath (Join-Path $script:RunPath 'gpresult-computer.txt') -Encoding UTF8
     } catch { }
     foreach ($user in @(Get-ADUser -Filter * -Properties Description, info -ErrorAction SilentlyContinue)) {
-        $text = "$($user.Description) $($user.info)"
+        $text = "$(Get-OptionalProperty $user 'Description') $(Get-OptionalProperty $user 'info')"
         if ($text -match '(?i)pass(word|wd)?\s*[:=]|\bpwd\b|temp(orary)? pass') { Write-LabWarning "AD user $($user.SamAccountName) has what looks like a password in its Description/Notes. Clear that text (Properties > General/Telephones)." }
     }
 }
@@ -1033,13 +1055,13 @@ function Invoke-DnsHardening {
         $zoneName = $zone.ZoneName
         $isDs = [bool]$zone.IsDsIntegrated
         $wantUpdate = if ($isDs) { 'Secure' } else { 'None' }
-        if ([string]$zone.DynamicUpdate -ne $wantUpdate) {
+        if ([string](Get-OptionalProperty $zone 'DynamicUpdate') -ne $wantUpdate) {
             Invoke-LabChange 'DnsDynamicUpdate' $zoneName "Set dynamic updates to $wantUpdate (Secure only is available for AD-integrated zones)" { Set-DnsServerPrimaryZone -Name $zoneName -DynamicUpdate $wantUpdate }
         }
-        if ([string]$zone.SecureSecondaries -ne 'NoTransfer') {
+        if ([string](Get-OptionalProperty $zone 'SecureSecondaries') -ne 'NoTransfer') {
             Invoke-LabChange 'DnsZoneTransfer' $zoneName 'Disable zone transfers to every server' { Set-DnsServerPrimaryZone -Name $zoneName -SecureSecondaries NoTransfer }
         }
-        if ([string]$zone.Notify -ne 'NoNotify') {
+        if ([string](Get-OptionalProperty $zone 'Notify') -ne 'NoNotify') {
             Invoke-LabChange 'DnsZoneNotify' $zoneName 'Stop notifying other servers about zone changes' { Set-DnsServerPrimaryZone -Name $zoneName -Notify NoNotify }
         }
     }
