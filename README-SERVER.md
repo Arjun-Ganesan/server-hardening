@@ -53,3 +53,23 @@ It does **not** automatically: delete files or apps, remove unknown GPOs, remove
 | WinRM / "no centralized management tools" | `WinRM` added to `DisableServiceNames` in the config |
 | SMB 1.x | Disabled through SMB settings; `FS-SMB1` was taken out of `RemoveFeatureNames` because removing the feature hung for an hour |
 | Media, SharpHound archive, password text file, ASPX web shell, Hashcat/HFS/Pinball | The file scan (now on by default; `-SkipFileScan` turns it off) walks every fixed drive except Windows system folders and writes **`review-files.txt`**, highest priority first: likely web shells (dangerous code or scripts in an `uploads` folder), hacking/remote-access tools and games by name (including folders and zip contents, such as SharpHound/BloodHound data), plain-text files mentioning passwords, media files, archives and programs/scripts in unusual places. Nothing is deleted automatically. |
+
+## Added for the State Round (domain controller)
+
+`server.config.json` is filled in for the State Round Windows Server 2022 README (afa.internal domain controller + DNS; Wireshark and WinMerge authorized; hhogan's weak password reset).
+
+New checks for what a departing contractor/attacker leaves on a DC:
+
+| Check | What happens |
+| --- | --- |
+| DNS zone transfers / notify | Every primary zone: transfers off, notify off, secure-only updates. Secondary/stub/forwarder zones and DNS forwarders are reported |
+| DCSync (replication) rights | Removed from any domain account that is not a default holder (domain root) |
+| Explicit permissions for user accounts on the domain root or AdminSDHolder | Removed |
+| Pre-Windows 2000 Compatible Access containing Everyone / Anonymous | Removed |
+| Weak fine-grained password policies | Raised to the domain standard |
+| SID history, resource-based delegation on the DC | Cleared; other delegation, nested admin groups and adminCount leftovers reported |
+| Extra GPOs, domain trusts, passwords in AD user descriptions | Reported (GPO HTML reports saved in the report folder) |
+| Windows folder | Second scan for tool-named files, media, AD database/hash copies, unsigned programs in Windows/System32/SysWOW64/Globalization, and scripts in SYSVOL |
+| Role removal | Each removal times out after 10 minutes instead of hanging |
+
+Authorized programs (`ProtectedApplicationPatterns`) are now matched against every folder in a path, so files inside `C:\Program Files\Wireshark` are not flagged.

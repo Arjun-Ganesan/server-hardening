@@ -57,6 +57,8 @@ $script:EssentialServices = @('RpcSs','DcomLaunch','SamSs','LSM','EventLog','Win
 $script:ProtectedFeatures = @('AD-Domain-Services','GPMC','RSAT-AD-Tools','RSAT-AD-PowerShell','RSAT-ADDS','RSAT-ADDS-Tools','RSAT-AD-AdminCenter','RSAT-DNS-Server','FileAndStorage-Services','Storage-Services','NET-Framework-45-Features','NET-Framework-45-Core','PowerShellRoot','PowerShell','PowerShell-ISE','WoW64-Support','Windows-Defender','Windows-Defender-Features','Server-Gui-Mgmt-Infra','Server-Gui-Shell','User-Interfaces-Infra')
 # Shares that must never be removed.
 $script:AlwaysKeepShares = @('SYSVOL','NETLOGON','CertEnroll')
+# Longest time one role/feature removal may take before the script moves on.
+$script:FeatureTimeoutSeconds = 600
 
 function Resolve-LabConfigPath {
     param([string]$Path, [string]$ScriptDirectory)
@@ -831,6 +833,147 @@ function Invoke-DomainAccountHardening {
     }
 }
 
+# ---------------------------------------------------------------- domain controller: contractor / attacker leftovers
+
+function Get-SidObjectClass {
+    # Returns 'user', 'group', 'computer' or '' for a domain SID.
+    param([string]$Sid)
+    if (-not $script:SidClassCache) { $script:SidClassCache = @{} }
+    if ($script:SidClassCache.ContainsKey($Sid)) { return $script:SidClassCache[$Sid] }
+    $class = ''
+    try { $obj = Get-ADObject -Filter "objectSid -eq '$Sid'" -ErrorAction Stop | Select-Object -First 1; if ($obj) { $class = [string]$obj.ObjectClass } } catch { }
+    $script:SidClassCache[$Sid] = $class
+    return $class
+}
+
+function Invoke-DomainRootAclCleanup {
+    # Removes replication (DCSync) rights and explicit write/control rights that the contractor or an attacker granted
+    # to ordinary accounts on the domain root and on AdminSDHolder (which copies its permissions onto every admin account).
+    $d = $script:DomainSid
+    $replicationGuids = @('1131f6aa-9c07-11d1-f79f-00c04fc2dcd2', '1131f6ad-9c07-11d1-f79f-00c04fc2dcd2', '89e95b76-444d-4c62-991a-0facbeda640c')
+    # Default holders of these rights.
+    $allowed = @('S-1-5-32-544', 'S-1-5-9', 'S-1-5-18', "$d-512", "$d-516", "$d-518", "$d-519", "$d-498", "$d-521", "$d-522")
+    $dangerousRights = [System.DirectoryServices.ActiveDirectoryRights]'GenericAll, GenericWrite, WriteDacl, WriteOwner, ExtendedRight, WriteProperty, CreateChild, DeleteChild, Delete'
+    $targets = @($script:Domain.DistinguishedName, "CN=AdminSDHolder,CN=System,$($script:Domain.DistinguishedName)")
+    $rows = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($dn in $targets) {
+        try { $acl = Get-Acl -Path "AD:\$dn" -ErrorAction Stop } catch { Write-LabWarning "Cannot read permissions on ${dn}: $($_.Exception.Message)"; continue }
+        foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+            if ([string]$rule.AccessControlType -ne 'Allow') { continue }
+            $sid = $rule.IdentityReference.Value
+            if ($sid -in $allowed -or $sid -notlike "$d-*") { continue }   # never touch built-in/well-known principals
+            $objectType = ([guid]$rule.ObjectType).ToString()
+            $isReplication = $objectType -in $replicationGuids -or ($objectType -eq [guid]::Empty.ToString() -and (($rule.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]'ExtendedRight, GenericAll') -ne 0))
+            $class = Get-SidObjectClass $sid
+            $isUserGrant = $class -in @('user', 'computer', 'inetOrgPerson', 'msDS-GroupManagedServiceAccount') -and (($rule.ActiveDirectoryRights -band $dangerousRights) -ne 0)
+            if (-not ($isReplication -or $isUserGrant)) { continue }
+            $who = $sid
+            try { $who = ([Security.Principal.SecurityIdentifier]$sid).Translate([Security.Principal.NTAccount]).Value } catch { }
+            $label = if ($isReplication) { 'directory replication (DCSync - lets them copy every password hash)' } else { "$($rule.ActiveDirectoryRights)" }
+            $rows.Add([pscustomobject]@{ Object = $dn; Account = $who; SID = $sid; Rights = $label })
+            $targetDn = $dn; $badRule = $rule
+            Invoke-LabChange 'DomainAclCleanup' "$who on $dn" "Remove $label permission granted to $who" {
+                $current = Get-Acl -Path "AD:\$targetDn"
+                [void]$current.RemoveAccessRuleSpecific($badRule)
+                Set-Acl -Path "AD:\$targetDn" -AclObject $current
+            }
+        }
+    }
+    Save-Json 'review-domain-acl.json' @($rows)
+}
+
+function Invoke-PreWindows2000Cleanup {
+    # "Pre-Windows 2000 Compatible Access" must not contain Everyone or Anonymous Logon (lets anyone read AD).
+    try { $group = Get-ADGroup -Identity 'S-1-5-32-554' -Properties member } catch { return }
+    foreach ($memberDn in @($group.member)) {
+        if ($memberDn -match '^CN=(S-1-1-0|S-1-5-7),') {
+            $who = if ($Matches[1] -eq 'S-1-1-0') { 'Everyone' } else { 'ANONYMOUS LOGON' }
+            $removeDn = $memberDn
+            Invoke-LabChange 'PreWin2000Access' $who 'Remove from Pre-Windows 2000 Compatible Access (anonymous AD reading)' { Set-ADGroup -Identity 'S-1-5-32-554' -Remove @{ member = $removeDn } }
+        }
+    }
+}
+
+function Invoke-FineGrainedPolicyCheck {
+    # A fine-grained password policy overrides the domain policy for the users it applies to.
+    $p = $script:Profile.PasswordPolicy
+    foreach ($fgpp in @(Get-ADFineGrainedPasswordPolicy -Filter * -ErrorAction SilentlyContinue)) {
+        $weak = $fgpp.MinPasswordLength -lt $p.MinimumLength -or -not $fgpp.ComplexityEnabled -or $fgpp.ReversibleEncryptionEnabled -or $fgpp.PasswordHistoryCount -lt $p.History -or $fgpp.LockoutThreshold -eq 0 -or $fgpp.MaxPasswordAge -eq [TimeSpan]::Zero
+        $appliesTo = @($fgpp.AppliesTo | ForEach-Object { ($_ -split ',')[0] -replace '^CN=' }) -join ', '
+        if ($weak) {
+            $fgppDn = $fgpp.DistinguishedName
+            Invoke-LabChange 'FineGrainedPolicy' $fgpp.Name "Raise weak fine-grained password policy (applies to: $appliesTo) to the domain standard" {
+                Set-ADFineGrainedPasswordPolicy -Identity $fgppDn -MinPasswordLength $p.MinimumLength -ComplexityEnabled $true -ReversibleEncryptionEnabled $false -PasswordHistoryCount $p.History `
+                    -MinPasswordAge ([TimeSpan]::FromDays($p.MinimumAgeDays)) -MaxPasswordAge ([TimeSpan]::FromDays($p.MaximumAgeDays)) `
+                    -LockoutThreshold $p.LockoutThreshold -LockoutDuration ([TimeSpan]::FromMinutes($p.LockoutMinutes)) -LockoutObservationWindow ([TimeSpan]::FromMinutes($p.ResetCounterMinutes))
+            }
+        } else {
+            Write-LabWarning "Fine-grained password policy '$($fgpp.Name)' applies to $appliesTo. It is not weak, but check the README does not forbid it."
+        }
+    }
+}
+
+function Invoke-DomainObjectCleanup {
+    # SID history and resource-based delegation on domain controllers are classic backdoors.
+    foreach ($user in @(Get-ADUser -LDAPFilter '(sIDHistory=*)' -Properties sIDHistory -ErrorAction SilentlyContinue)) {
+        $udn = $user.DistinguishedName; $values = @($user.sIDHistory | ForEach-Object { $_.Value })
+        Invoke-LabChange 'SidHistory' $user.SamAccountName "Remove SID history ($($values -join ', ')) - it can secretly grant another account's rights" { Set-ADUser -Identity $udn -Remove @{ sIDHistory = $values } }
+    }
+    foreach ($dc in @(Get-ADDomainController -Filter * -ErrorAction SilentlyContinue)) {
+        $computer = Get-ADComputer -Identity $dc.ComputerObjectDN -Properties 'msDS-AllowedToActOnBehalfOfOtherIdentity' -ErrorAction SilentlyContinue
+        if ($computer -and $computer.'msDS-AllowedToActOnBehalfOfOtherIdentity') {
+            $cdn = $computer.DistinguishedName
+            Invoke-LabChange 'DcDelegation' $computer.Name 'Clear resource-based delegation on the domain controller (lets another account impersonate admins to it)' { Set-ADComputer -Identity $cdn -Clear 'msDS-AllowedToActOnBehalfOfOtherIdentity' }
+        }
+    }
+    foreach ($obj in @(Get-ADObject -LDAPFilter '(msDS-AllowedToDelegateTo=*)' -Properties 'msDS-AllowedToDelegateTo', sAMAccountName -ErrorAction SilentlyContinue)) {
+        Write-LabWarning "$($obj.sAMAccountName) may delegate (impersonate users) to: $(@($obj.'msDS-AllowedToDelegateTo') -join ', '). Clear it on the account's Delegation tab unless the README needs it."
+    }
+    $privileged = @{}
+    foreach ($groupSid in @("$($script:DomainSid)-512", "$($script:DomainSid)-519", "$($script:DomainSid)-518", 'S-1-5-32-544', 'S-1-5-32-548', 'S-1-5-32-549', 'S-1-5-32-550', 'S-1-5-32-551')) {
+        try { foreach ($m in Get-ADGroupMember -Identity $groupSid -Recursive -ErrorAction Stop) { $privileged[$m.SID.Value] = $true } } catch { }
+    }
+    foreach ($user in @(Get-ADUser -LDAPFilter '(adminCount=1)' -ErrorAction SilentlyContinue)) {
+        if ($user.SID.Value -match '-50[02]$' -or $privileged.ContainsKey($user.SID.Value)) { continue }
+        Write-LabWarning "AD user $($user.SamAccountName) is marked as a former admin (adminCount=1) but is in no admin group now - check it was not an admin earlier for a reason (contractor account?)."
+    }
+    foreach ($groupSid in @("$($script:DomainSid)-512", 'S-1-5-32-544', "$($script:DomainSid)-519", "$($script:DomainSid)-518")) {
+        try {
+            foreach ($m in Get-ADGroupMember -Identity $groupSid -Recursive -ErrorAction Stop) {
+                if ($m.objectClass -eq 'user' -and $m.SamAccountName -notin $script:Profile.Administrators -and $m.SID.Value -notmatch '-500$') {
+                    Write-LabWarning "$($m.SamAccountName) is an administrator through a NESTED group in $groupSid. Remove that nested group membership in AD Users and Computers."
+                }
+            }
+        } catch { }
+    }
+}
+
+function Save-DomainReview {
+    # Things a contractor may leave behind that should be checked by hand.
+    try {
+        foreach ($trust in @(Get-ADTrust -Filter * -ErrorAction Stop)) {
+            Write-LabWarning "Domain trust to '$($trust.Name)' ($($trust.Direction)). If it is the contractor's domain or unknown, remove it: Active Directory Domains and Trusts > afa domain > Properties > Trusts."
+        }
+    } catch { }
+    if (Get-Command Get-GPO -ErrorAction SilentlyContinue) {
+        $defaults = @($script:DefaultDomainPolicyGuid, $script:DefaultDcPolicyGuid) | ForEach-Object { $_.ToLowerInvariant() }
+        $custom = @(Get-GPO -All -ErrorAction SilentlyContinue | Where-Object { $_.Id.ToString().ToLowerInvariant() -notin $defaults })
+        foreach ($gpo in $custom) {
+            $reportPath = Join-Path $script:RunPath ("gpo-" + ($gpo.DisplayName -replace '[^A-Za-z0-9_.-]', '_') + '.html')
+            try { Get-GPOReport -Guid $gpo.Id -ReportType Html -Path $reportPath -ErrorAction Stop } catch { }
+            Write-LabWarning "Extra Group Policy object '$($gpo.DisplayName)' (modified $($gpo.ModificationTime)). Open $reportPath; if it weakens security, runs scripts, or was left by the contractor, unlink/delete it in Group Policy Management."
+        }
+    }
+    try {
+        $results = Invoke-Native 'gpresult.exe' @('/scope', 'computer', '/r')
+        $results | Set-Content -LiteralPath (Join-Path $script:RunPath 'gpresult-computer.txt') -Encoding UTF8
+    } catch { }
+    foreach ($user in @(Get-ADUser -Filter * -Properties Description, info -ErrorAction SilentlyContinue)) {
+        $text = "$($user.Description) $($user.info)"
+        if ($text -match '(?i)pass(word|wd)?\s*[:=]|\bpwd\b|temp(orary)? pass') { Write-LabWarning "AD user $($user.SamAccountName) has what looks like a password in its Description/Notes. Clear that text (Properties > General/Telephones)." }
+    }
+}
+
 # ---------------------------------------------------------------- roles / features / services
 
 function Get-FeatureImpact {
@@ -870,7 +1013,14 @@ function Invoke-FeatureRemoval {
             continue
         }
         Invoke-LabChange 'RemoveFeature' $name "Uninstall unneeded role/feature (also removes: $(@($impact | Where-Object { $_ -ne $name }) -join ', '))" {
-            $result = Uninstall-WindowsFeature -Name $name
+            # Runs in a background job so a stuck Windows servicing operation cannot freeze the whole script.
+            $job = Start-Job -ScriptBlock { param($n) Uninstall-WindowsFeature -Name $n } -ArgumentList $name
+            if (-not (Wait-Job -Job $job -Timeout $script:FeatureTimeoutSeconds)) {
+                $script:RebootNeeded = $true
+                throw "Still running after $([int]($script:FeatureTimeoutSeconds / 60)) minutes; left running in the background. Restart the server later to finish it."
+            }
+            $result = Receive-Job -Job $job -ErrorAction Stop
+            Remove-Job -Job $job -Force
             if (-not $result.Success) { throw "Uninstall-WindowsFeature reported failure (ExitCode $($result.ExitCode))." }
             if ([string]$result.RestartNeeded -ne 'No') { $script:RebootNeeded = $true }
         }
@@ -887,9 +1037,19 @@ function Invoke-DnsHardening {
             Invoke-LabChange 'DnsDynamicUpdate' $zoneName "Set dynamic updates to $wantUpdate (Secure only is available for AD-integrated zones)" { Set-DnsServerPrimaryZone -Name $zoneName -DynamicUpdate $wantUpdate }
         }
         if ([string]$zone.SecureSecondaries -ne 'NoTransfer') {
-            Invoke-LabChange 'DnsZoneTransfer' $zoneName 'Disable zone transfers' { Set-DnsServerPrimaryZone -Name $zoneName -SecureSecondaries NoTransfer }
+            Invoke-LabChange 'DnsZoneTransfer' $zoneName 'Disable zone transfers to every server' { Set-DnsServerPrimaryZone -Name $zoneName -SecureSecondaries NoTransfer }
+        }
+        if ([string]$zone.Notify -ne 'NoNotify') {
+            Invoke-LabChange 'DnsZoneNotify' $zoneName 'Stop notifying other servers about zone changes' { Set-DnsServerPrimaryZone -Name $zoneName -Notify NoNotify }
         }
     }
+    foreach ($zone in @(Get-DnsServerZone | Where-Object { -not $_.IsAutoCreated -and [string]$_.ZoneType -in @('Secondary','Stub','Forwarder') })) {
+        Write-LabWarning "DNS has a $($zone.ZoneType) zone '$($zone.ZoneName)' that points at another server. If it belongs to the contractor/an unknown server, delete it in DNS Manager."
+    }
+    try {
+        $forwarders = @((Get-DnsServerForwarder -ErrorAction Stop).IPAddress | Where-Object { $_ })
+        if ($forwarders.Count) { Write-LabWarning "DNS forwards lookups to: $($forwarders -join ', '). Remove any address the README does not mention (DNS Manager > server > Properties > Forwarders)." }
+    } catch { }
     Invoke-LabChange 'DnsRestart' 'DNS' 'Restart DNS Server so the SIGRed TcpReceivePacketSize value takes effect' { Restart-Service -Name DNS -Force }
 }
 
@@ -1000,6 +1160,7 @@ function Invoke-DefenderExclusionCleanup {
         if (-not $proc -or $proc -like 'N/A*') { continue }
         if ($proc -match '(?i)ccs|cyberpatriot') { continue }
         $leaf = ([IO.Path]::GetFileName($proc)).ToLowerInvariant()
+        if (Test-ProtectedName $proc) { Write-LabWarning "Defender excludes authorized program '$proc'; review it."; continue }
         $risky = $proc -match '\*' -or $leaf -match '^(cmd|powershell|pwsh|wscript|cscript|mshta|rundll32|regsvr32|msbuild|certutil|bitsadmin|explorer|svchost|w3wp)(\.exe)?$' -or (Test-ToolName $leaf) -or $proc -match '(?i)\\(temp|tmp|downloads|desktop|public|appdata)\\'
         if ($risky) {
             Invoke-LabChange 'DefenderExclusion' "Process: $proc" 'Remove dangerous Defender process exclusion' { Remove-MpPreference -ExclusionProcess $proc }
@@ -1076,10 +1237,11 @@ function Test-ToolName {
 }
 
 function Test-ProtectedName {
+    # True when the name, or any folder in the path, matches a README-authorized application pattern (for example Wireshark*).
     param([string]$Name)
-    foreach ($pattern in $script:Profile.ProtectedApplicationPatterns) {
-        $bare = $pattern.Trim('*')
-        if ($bare -and $Name -like "*$bare*") { return $true }
+    foreach ($segment in ($Name -split '\\')) {
+        if (-not $segment) { continue }
+        foreach ($pattern in $script:Profile.ProtectedApplicationPatterns) { if ($segment -like $pattern) { return $true } }
     }
     return $false
 }
@@ -1106,6 +1268,10 @@ function Get-ScanItems {
 function Test-SkipScanFolder {
     param([string]$FullName, [string]$Name, [string]$Parent)
     $full = $FullName.TrimEnd('\') + '\'
+    if ($script:WindowsPass) {
+        foreach ($prefix in $script:WindowsSkipPrefixes) { if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+        return $false
+    }
     if ($full.StartsWith("$env:SystemRoot\Temp\", [StringComparison]::OrdinalIgnoreCase)) { return $false }
     foreach ($prefix in $script:ScanSkipPrefixes) { if ($full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
     $parentLower = $Parent.TrimEnd('\').ToLowerInvariant()
@@ -1138,6 +1304,7 @@ function Find-ReviewFiles {
     $webShellPattern = '(?i)Process\.Start|ProcessStartInfo|System\.Diagnostics\.Process|cmd(\.exe)?\s*/c|powershell(\.exe)?\s+-|WScript\.Shell|Shell\.Application|\beval\s*\(|\bExecute(Global)?\s*\(|shell_exec|passthru|proc_open|\bsystem\s*\(|base64_decode|FromBase64String|Assembly\.Load|Request\.(Form|QueryString|Params|Item)\s*[\[\(]\s*"(cmd|c|exec|command|run|x)"'
     $dataPattern = '(?i)^[a-z]:\\(Users\\[^\\]+\\(Desktop|Downloads|Documents|Music|Videos|Pictures|Favorites|OneDrive)|Users\\Public|Shares|inetpub|ProgramData|Temp|Tmp|Backup|Windows\\Temp)'
     $userAppData = '(?i)\\AppData\\'
+    $credentialDumpPattern = '(?i)^(ntds\.(dit|jfm)|(sam|system|security)(\.(save|sav|bak|hiv|hive|old|reg))?|.+\.kirbi|.+\.ccache|lsass.*\.(dmp|zip)|.+\.dmp)$'
     $startup = '(?i)\\Start Menu\\Programs\\Startup\\'
     $standardTop = @('users','program files','program files (x86)','programdata','windows','inetpub','perflogs')
 
@@ -1156,7 +1323,7 @@ function Find-ReviewFiles {
         if (@($flaggedDirs | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
         $name = $item.Name
         $isDir = $item -is [IO.DirectoryInfo]
-        $protectedName = Test-ProtectedName $name
+        $protectedName = Test-ProtectedName $full
         $inInetpub = $full -like "$sys\inetpub\*"
         $inAppData = $full -match $userAppData
         $inProgramFiles = @($script:ProgramFilesLower | Where-Object { $full.ToLowerInvariant().StartsWith($_ + '\') }).Count -gt 0
@@ -1182,6 +1349,7 @@ function Find-ReviewFiles {
             Add-Finding 6 'Website file' 'Website page - probably legitimate; open it if unsure' $item
             continue
         }
+        if ($name -match $credentialDumpPattern) { Add-Finding 2 'Prohibited file (stolen credentials)' 'Copy of the AD database, a registry password hive, a memory dump or Kerberos tickets' $item; continue }
         if ($ext -in $media) {
             if (-not $inProgramFiles) { Add-Finding 4 'Prohibited file (media)' 'Media file' $item }
             continue
@@ -1217,6 +1385,37 @@ function Find-ReviewFiles {
         if ($ext -in $execExt -and $isDataLocation -and -not $inProgramFiles -and ($full -notmatch $userAppData -or $full -match $startup -or $full -match '(?i)\\AppData\\Local\\Temp\\')) {
             if ($ext -eq '.lnk' -and $full -notmatch $startup) { continue }
             Add-Finding 4 'Program/script in an unusual place' 'Executable or script outside Program Files (Downloads/Desktop/Temp/ProgramData/Startup or a custom folder)' $item
+        }
+    }
+
+    # --- second pass: inside C:\Windows (renamed backdoors, tools and media hidden among system files)
+    $win = $env:SystemRoot
+    $script:WindowsSkipPrefixes = @("$win\WinSxS\", "$win\assembly\", "$win\servicing\", "$win\SoftwareDistribution\", "$win\Installer\", "$win\Microsoft.NET\", "$win\Media\", "$win\Fonts\", "$win\Logs\", "$win\Prefetch\", "$win\SystemApps\", "$win\SystemResources\", "$win\Temp\", "$win\System32\DriverStore\", "$win\System32\CatRoot\", "$win\System32\CatRoot2\", "$win\System32\winevt\", "$win\System32\LogFiles\", "$win\WinStore\", "$win\InfusedApps\", "$win\diagnostics\")
+    $legitDumpFolders = @("$win\NTDS\", "$win\System32\config\", "$win\SYSVOL\", "$win\repair\", "$win\Minidump\", "$win\LiveKernelReports\")
+    $windowsMedia = @($media | Where-Object { $_ -notin @('.wav','.wma','.mid','.midi') })
+    $script:WindowsPass = $true
+    try {
+        foreach ($item in Get-ScanItems -Roots @($win)) {
+            if ($item -is [IO.DirectoryInfo]) {
+                if (-not (Test-ProtectedName $item.FullName) -and (Test-ToolName $item.Name)) { Add-Finding 2 'Unwanted software / hacking tool' 'Tool-named folder hidden inside the Windows folder' $item }
+                continue
+            }
+            $name = $item.Name; $ext = $item.Extension.ToLowerInvariant(); $full = $item.FullName
+            $legitPlace = @($legitDumpFolders | Where-Object { $full.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+            if (-not $legitPlace -and $name -match $credentialDumpPattern -and $name -notmatch '(?i)^(system|security|sam)$' -and $ext -ne '.dmp') { Add-Finding 2 'Prohibited file (stolen credentials)' 'Credential/AD database copy hidden inside the Windows folder' $item; continue }
+            if (-not (Test-ProtectedName $full) -and ($name -in $script:Profile.ReviewExecutableNames -or (Test-ToolName $name))) { Add-Finding 2 'Unwanted software / hacking tool' 'Tool-named file hidden inside the Windows folder' $item; continue }
+            if ($ext -in $windowsMedia) { Add-Finding 3 'Prohibited file (media)' 'Media file hidden inside the Windows folder' $item; continue }
+            if ($full -like "$win\SYSVOL\*" -and $ext -in $execExt) { Add-Finding 3 'Script in SYSVOL/NETLOGON (runs through Group Policy)' 'Logon/startup script or program in SYSVOL - every domain computer can run it; check what it does and which GPO uses it' $item; continue }
+        }
+    } finally { $script:WindowsPass = $false }
+    # Programs in the main Windows folders must be signed by Microsoft; anything else is usually a renamed backdoor (for example nc.exe).
+    $signatureFolders = @(@($win, "$win\System32", "$win\SysWOW64") | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter *.exe -File -Force -ErrorAction SilentlyContinue }) + @(Get-ChildItem -LiteralPath "$win\Globalization" -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe','.dll','.bat','.ps1','.vbs') })
+    foreach ($exe in $signatureFolders) {
+        try { $sig = Get-AuthenticodeSignature -LiteralPath $exe.FullName -ErrorAction Stop } catch { continue }
+        $signer = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }
+        if ([string]$sig.Status -ne 'Valid' -or $signer -notmatch 'O=Microsoft Corporation') {
+            if ($signer -match '(?i)VMware|Oracle|Red Hat|Citrix') { continue }
+            Add-Finding 2 'Malware (unsigned program in Windows folder)' "Not signed by Microsoft (signature: $($sig.Status)) - Windows programs always are; often a renamed backdoor" $exe
         }
     }
 
@@ -1379,6 +1578,11 @@ try {
         Invoke-DomainAccountHardening
         Invoke-LabChange 'DomainAccountPolicy' 'Default Domain Policy' 'Enforce domain password/lockout policy (AD + GPO template)' { Set-DomainAccountPolicy }
         Invoke-LabChange 'DcPolicy' 'Default Domain Controllers Policy' 'Write security options; remove Everyone/Pre-Windows 2000 from network logon; deny Guests logon' { Set-DomainControllerPolicy -Plan $registryPlan }
+        Invoke-DomainRootAclCleanup
+        Invoke-PreWindows2000Cleanup
+        Invoke-FineGrainedPolicyCheck
+        Invoke-DomainObjectCleanup
+        Save-DomainReview
     } else {
         Invoke-LocalAccountHardening
         Invoke-LabChange 'AccountPolicy' 'Local security policy' 'Enforce password/lockout policy and restrict selected user rights while preserving service identities' { Set-AccountPolicy }
