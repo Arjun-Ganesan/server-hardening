@@ -1608,6 +1608,11 @@ try {
     # --- accounts and policy
     if ($script:IsDC) {
         Invoke-DomainAccountHardening
+        # A Domain Admins membership added during this run only takes effect after signing out and back in.
+        $tokenSids = @([Security.Principal.WindowsIdentity]::GetCurrent().Groups | ForEach-Object { $_.Value })
+        if ("$($script:DomainSid)-512" -notin $tokenSids -and "$($script:DomainSid)-519" -notin $tokenSids) {
+            Write-LabWarning 'You are not signed in as a Domain Admin yet (membership is only picked up at sign-in). The domain password policy and DC policy steps will fail: restart or sign out and back in, then run Apply again.'
+        }
         Invoke-LabChange 'DomainAccountPolicy' 'Default Domain Policy' 'Enforce domain password/lockout policy (AD + GPO template)' { Set-DomainAccountPolicy }
         Invoke-LabChange 'DcPolicy' 'Default Domain Controllers Policy' 'Write security options; remove Everyone/Pre-Windows 2000 from network logon; deny Guests logon' { Set-DomainControllerPolicy -Plan $registryPlan }
         Invoke-DomainRootAclCleanup
