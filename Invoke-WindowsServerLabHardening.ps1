@@ -959,9 +959,14 @@ function Invoke-DomainObjectCleanup {
         if ($user.SID.Value -match '-50[02]$' -or $privileged.ContainsKey($user.SID.Value)) { continue }
         Write-LabWarning "AD user $($user.SamAccountName) is marked as a former admin (adminCount=1) but is in no admin group now - check it was not an admin earlier for a reason (contractor account?)."
     }
+    # Users who are DIRECT members of any privileged group are handled by the group cleanup, so they are not "nested" findings.
+    $directAny = @{}
+    foreach ($spec in Get-PrivilegedGroupSpecs) {
+        try { foreach ($m in Get-ADGroupMember -Identity $spec.Identity -ErrorAction Stop) { $directAny[$m.SID.Value] = $true } } catch { }
+    }
     foreach ($groupSid in @("$($script:DomainSid)-512", 'S-1-5-32-544', "$($script:DomainSid)-519", "$($script:DomainSid)-518")) {
         try {
-            $direct = @(Get-ADGroupMember -Identity $groupSid -ErrorAction Stop | ForEach-Object { $_.SID.Value })
+            $direct = @(Get-ADGroupMember -Identity $groupSid -ErrorAction Stop | ForEach-Object { $_.SID.Value }) + @($directAny.Keys)
             foreach ($m in Get-ADGroupMember -Identity $groupSid -Recursive -ErrorAction Stop) {
                 if ($m.SID.Value -in $direct) { continue }   # direct members are handled by the privileged-group cleanup
                 if ($m.objectClass -eq 'user' -and $m.SamAccountName -notin $script:Profile.Administrators -and $m.SID.Value -notmatch '-500$') {
@@ -1234,6 +1239,8 @@ function Save-ListenerReview {
     Save-Json 'review-listeners.json' $rows
     foreach ($row in $rows) {
         if ($row.ProcessId -in @(0, 4)) { continue }
+        # Core Windows processes can hide their path from WMI; never report (or suggest stopping) them.
+        if (-not $row.Path -and $row.Process -match '(?i)^(wininit|services|lsass|svchost|spoolsv|smss|csrss|winlogon|System|dns|ismserv|dfsrs|Microsoft\.ActiveDirectory\.WebServices)(\.exe)?$') { continue }
         if ($row.Path -and $row.Path -like "$env:SystemRoot\*") { continue }
         if ($row.Path -match '(?i)ccs|cyberpatriot') { continue }
         $label = if ((Test-ToolName $row.Process) -or (Test-ToolName ([string]$row.Path))) { 'UNWANTED software' } else { 'non-Windows program' }
