@@ -62,6 +62,9 @@ New checks for what a departing contractor/attacker leaves on a DC:
 
 | Check | What happens |
 | --- | --- |
+| LDAP signing / channel binding | **Not changed.** Requiring them stopped DNS from loading its zones on the State Round DC |
+| DNS client on the DC | Warns if the DC does not use itself for DNS (SYSVOL and Group Policy break) |
+| Services that others depend on | Never disabled (Remote Registry is needed by DFS Namespace, which serves SYSVOL) |
 | DNS zone transfers / notify | Every primary zone: transfers off, notify off, secure-only updates. Secondary/stub/forwarder zones and DNS forwarders are reported |
 | DCSync (replication) rights | Removed from any domain account that is not a default holder (domain root) |
 | Explicit permissions for user accounts on the domain root or AdminSDHolder | Removed |

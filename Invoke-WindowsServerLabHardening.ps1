@@ -441,8 +441,8 @@ function New-RegistryPlan {
         $settings.Add(@($netlogon,'SealSecureChannel',1))
         $settings.Add(@($netlogon,'SignSecureChannel',1))
         $settings.Add(@($netlogon,'RequireStrongKey',1))
-        $settings.Add(@($ntds,'LDAPServerIntegrity',2))               # LDAP signing required
-        $settings.Add(@($ntds,'LdapEnforceChannelBinding',2))         # LDAP channel binding always
+        # LDAPServerIntegrity=2 / LdapEnforceChannelBinding=2 are NOT set: on the State Round DC they stopped the
+        # DNS Server from loading its AD-integrated zones (event 4000/4007), which took down DNS and Group Policy.
         $settings.Add(@($lsa,'SubmitControl',0))                      # Server Operators cannot schedule tasks
     }
     if ($script:HasDnsServer) {
@@ -455,7 +455,7 @@ function New-RegistryPlan {
 
 # Registry settings that are "Security Options". On a DC they are also written into the
 # Default Domain Controllers Policy so Group Policy refresh does not revert them.
-$script:GpoSecurityOptionNames = @('EnableLUA','ConsentPromptBehaviorAdmin','PromptOnSecureDesktop','FilterAdministratorToken','DisableCAD','DontDisplayLastUserName','InactivityTimeoutSecs','RestrictAnonymous','RestrictAnonymousSAM','EveryoneIncludesAnonymous','LimitBlankPasswordUse','NoLMHash','LmCompatibilityLevel','DisableDomainCreds','SCENoApplyLegacyAuditPolicy','SubmitControl','RequireSignOrSeal','SealSecureChannel','SignSecureChannel','RequireStrongKey','LDAPServerIntegrity','RequireSecuritySignature','EnableSecuritySignature')
+$script:GpoSecurityOptionNames = @('EnableLUA','ConsentPromptBehaviorAdmin','PromptOnSecureDesktop','FilterAdministratorToken','DisableCAD','DontDisplayLastUserName','InactivityTimeoutSecs','RestrictAnonymous','RestrictAnonymousSAM','EveryoneIncludesAnonymous','LimitBlankPasswordUse','NoLMHash','LmCompatibilityLevel','DisableDomainCreds','SCENoApplyLegacyAuditPolicy','SubmitControl','RequireSignOrSeal','SealSecureChannel','SignSecureChannel','RequireStrongKey','RequireSecuritySignature','EnableSecuritySignature')
 
 function Get-GpoRegistryValues {
     param([object[]]$Plan)
@@ -1608,6 +1608,15 @@ try {
     # --- accounts and policy
     if ($script:IsDC) {
         Invoke-DomainAccountHardening
+        # A domain controller must use itself for DNS, or it cannot find its own domain (SYSVOL, Group Policy, AD).
+        try {
+            $myIps = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object { $_.IPAddress }) + @('127.0.0.1')
+            foreach ($nic in @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.ServerAddresses -and $_.InterfaceAlias -notlike 'Loopback*' })) {
+                if (@($nic.ServerAddresses | Where-Object { $_ -in $myIps }).Count -eq 0) {
+                    Write-LabWarning "Network adapter '$($nic.InterfaceAlias)' uses $($nic.ServerAddresses -join ', ') for DNS but not this domain controller. Fix: Set-DnsClientServerAddress -InterfaceAlias '$($nic.InterfaceAlias)' -ServerAddresses 127.0.0.1, $($nic.ServerAddresses[0])"
+                }
+            }
+        } catch { }
         # A Domain Admins membership added during this run only takes effect after signing out and back in.
         $tokenSids = @([Security.Principal.WindowsIdentity]::GetCurrent().Groups | ForEach-Object { $_.Value })
         if ("$($script:DomainSid)-512" -notin $tokenSids -and "$($script:DomainSid)-519" -notin $tokenSids) {
