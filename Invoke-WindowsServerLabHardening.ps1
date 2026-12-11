@@ -1079,7 +1079,9 @@ function Invoke-DnsHardening {
         $forwarders = @((Get-DnsServerForwarder -ErrorAction Stop).IPAddress | Where-Object { $_ })
         if ($forwarders.Count) { Write-LabWarning "DNS forwards lookups to: $($forwarders -join ', '). Remove any address the README does not mention (DNS Manager > server > Properties > Forwarders)." }
     } catch { }
-    Invoke-LabChange 'DnsRestart' 'DNS' 'Restart DNS Server so the SIGRed TcpReceivePacketSize value takes effect' { Restart-Service -Name DNS -Force }
+    # DNS is NOT restarted here: on the State Round DC a DNS-only restart came back without its AD-integrated zones.
+    # The SIGRed value takes effect at the next reboot.
+    Write-LabWarning 'DNS SIGRed fix takes effect after the next restart. After restarting, test: nslookup <your domain> 127.0.0.1. If it fails: Restart-Service NTDS -Force; Start-Sleep 20; Restart-Service DNS -Force.'
 }
 
 function Invoke-IisHardening {
