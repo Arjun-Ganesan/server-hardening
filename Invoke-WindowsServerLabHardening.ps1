@@ -1251,8 +1251,8 @@ function Save-ListenerReview {
 # ---------------------------------------------------------------- suspicious file search
 
 # Keyword lists for hacking tools, remote-access tools, file servers, games and archives of them.
-$script:ToolKeywordsLong = @('sharphound','bloodhound','mimikatz','lazagne','rubeus','kerbrute','crackmapexec','netexec','impacket','hashcat','ophcrack','johntheripper','zenmap','netcat','nc64','wireshark','tshark','npcap','winpcap','brutus','angryip','ipscan','advanced_ip_scanner','advancedipscanner','metasploit','meterpreter','msfvenom','psexec','pwdump','fgdump','procdump','keylog','teamviewer','anydesk','ultravnc','tightvnc','realvnc','ammyy','radmin','screenconnect','httpfileserver','bittorrent','utorrent','qbittorrent','torrent','ccleaner','pinball','minesweeper','solitaire','freeciv','ettercap','aircrack','cheatengine','nirsoft','mailpassview','webbrowserpassview','chromepass','powersploit','cobaltstrike','reverse_shell','revshell','webshell')
-$script:ToolKeywordsExact = @('nmap','ncat','nc','hfs','cain','john','hydra','medusa','responder','sqlmap','nikto','burp','socat','chisel','ngrok')
+$script:ToolKeywordsLong = @('sharphound','bloodhound','mimikatz','lazagne','rubeus','kerbrute','crackmapexec','netexec','impacket','hashcat','ophcrack','johntheripper','zenmap','netcat','nc64','wireshark','tshark','npcap','winpcap','brutus','angryip','ipscan','advanced_ip_scanner','advancedipscanner','metasploit','meterpreter','msfvenom','psexec','pwdump','fgdump','procdump','keylog','teamviewer','anydesk','ultravnc','tightvnc','realvnc','ammyy','screenconnect','httpfileserver','bittorrent','utorrent','qbittorrent','torrent','ccleaner','pinball','minesweeper','solitaire','freeciv','ettercap','aircrack','cheatengine','nirsoft','mailpassview','webbrowserpassview','chromepass','powersploit','cobaltstrike','reverse_shell','revshell','webshell')
+$script:ToolKeywordsExact = @('nmap','ncat','nc','hfs','radmin','cain','john','hydra','medusa','responder','sqlmap','nikto','burp','socat','chisel','ngrok')
 
 function Test-ToolName {
     param([string]$Name)
@@ -1322,7 +1322,7 @@ function Find-ReviewFiles {
     $script:ScanSkipPrefixes = @(
         "$env:SystemRoot\", "$sys\`$Recycle.Bin\", "$sys\System Volume Information\", "$sys\Recovery\", "$sys\Windows.old\", "$sys\`$WinREAgent\", "$sys\Config.Msi\",
         "$env:ProgramData\Microsoft\", "$env:ProgramData\Package Cache\", "$env:ProgramData\Packages\", "$env:ProgramData\USOShared\", "$env:ProgramData\USOPrivate\",
-        "$env:ProgramData\regid.1991-06.com.microsoft\", "$env:ProgramData\WindowsServerHardeningLab\", "$env:ProgramData\Windows11HardeningLab\", "$sys\inetpub\custerr\", "$sys\inetpub\history\", "$sys\inetpub\temp\"
+        "$env:ProgramData\regid.1991-06.com.microsoft\", "$env:ProgramData\WindowsServerHardeningLab\", "$env:ProgramData\Windows11HardeningLab\", "$sys\inetpub\custerr\", "$sys\inetpub\history\", "$sys\inetpub\temp\", "$sys\CyberPatriot\"
     )
     if ($PSScriptRoot) { $script:ScanSkipPrefixes += ($PSScriptRoot.TrimEnd('\') + '\') }   # this repository (README mentions passwords)
     $roots = @($drives) + @("$env:SystemRoot\Temp")
@@ -1411,6 +1411,7 @@ function Find-ReviewFiles {
         }
         if ($ext -in $textExt -and $isDataLocation -and -not $inProgramFiles -and -not $inAppData -and $item.Length -gt 0) {
             $content = Read-Head $full $item.Length
+            if ($name -like 'Forensics Question*') { continue }
             if ($content -and [regex]::IsMatch($content, $passwordPattern)) { Add-Finding 3 'Prohibited file (passwords)' 'Plain-text file that mentions passwords/credentials' $item; continue }
         }
         if ($ext -in $execExt -and $isDataLocation -and -not $inProgramFiles -and ($full -notmatch $userAppData -or $full -match $startup -or $full -match '(?i)\\AppData\\Local\\Temp\\')) {
@@ -1421,7 +1422,7 @@ function Find-ReviewFiles {
 
     # --- second pass: inside C:\Windows (renamed backdoors, tools and media hidden among system files)
     $win = $env:SystemRoot
-    $script:WindowsSkipPrefixes = @("$win\WinSxS\", "$win\assembly\", "$win\servicing\", "$win\SoftwareDistribution\", "$win\Installer\", "$win\Microsoft.NET\", "$win\Media\", "$win\Fonts\", "$win\Logs\", "$win\Prefetch\", "$win\SystemApps\", "$win\SystemResources\", "$win\Temp\", "$win\System32\DriverStore\", "$win\System32\CatRoot\", "$win\System32\CatRoot2\", "$win\System32\winevt\", "$win\System32\LogFiles\", "$win\WinStore\", "$win\InfusedApps\", "$win\diagnostics\")
+    $script:WindowsSkipPrefixes = @("$win\WinSxS\", "$win\CbsTemp\", "$win\System32\migwiz\", "$win\System32\spool\drivers\", "$win\assembly\", "$win\servicing\", "$win\SoftwareDistribution\", "$win\Installer\", "$win\Microsoft.NET\", "$win\Media\", "$win\Fonts\", "$win\Logs\", "$win\Prefetch\", "$win\SystemApps\", "$win\SystemResources\", "$win\Temp\", "$win\System32\DriverStore\", "$win\System32\CatRoot\", "$win\System32\CatRoot2\", "$win\System32\winevt\", "$win\System32\LogFiles\", "$win\WinStore\", "$win\InfusedApps\", "$win\diagnostics\")
     $legitDumpFolders = @("$win\NTDS\", "$win\System32\config\", "$win\SYSVOL\", "$win\repair\", "$win\Minidump\", "$win\LiveKernelReports\")
     $windowsMedia = @($media | Where-Object { $_ -notin @('.wav','.wma','.mid','.midi') })
     $script:WindowsPass = $true
