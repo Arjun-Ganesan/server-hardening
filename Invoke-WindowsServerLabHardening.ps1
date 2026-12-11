@@ -791,7 +791,9 @@ function Invoke-DomainAccountHardening {
         if (-not $user.Enabled -and $passwordReady) { Invoke-LabChange 'EnableAuthorizedUser' $name 'Enable authorized account' { Enable-ADAccount -Identity $dn } }
         if (-not $passwordReady -and -not $user.Enabled) { Write-LabWarning "Account $name stays disabled because its password reset failed." }
         $bad = @()
-        if ($user.PasswordNeverExpires) { $bad += 'PasswordNeverExpires' }
+        # The auto-login/current account keeps "password never expires": turning it off could expire its password immediately and break auto-login.
+        $keepNeverExpires = $name -in $script:ProtectedNames
+        if ($user.PasswordNeverExpires -and -not $keepNeverExpires) { $bad += 'PasswordNeverExpires' }
         if ($user.PasswordNotRequired) { $bad += 'PasswordNotRequired' }
         if ($user.AllowReversiblePasswordEncryption) { $bad += 'ReversibleEncryption' }
         if ($user.DoesNotRequirePreAuth) { $bad += 'NoKerberosPreAuth' }
@@ -801,7 +803,7 @@ function Invoke-DomainAccountHardening {
         if ($user.CannotChangePassword) { $bad += 'CannotChangePassword' }
         if ($bad.Count) {
             Invoke-LabChange 'UserFlags' $name "Clear insecure account flags: $($bad -join ', ')" {
-                Set-ADAccountControl -Identity $dn -PasswordNeverExpires $false -PasswordNotRequired $false -AllowReversiblePasswordEncryption $false -DoesNotRequirePreAuth $false -UseDESKeyOnly $false -TrustedForDelegation $false -TrustedToAuthForDelegation $false -CannotChangePassword $false
+                Set-ADAccountControl -Identity $dn -PasswordNeverExpires ([bool]($keepNeverExpires -and $user.PasswordNeverExpires)) -PasswordNotRequired $false -AllowReversiblePasswordEncryption $false -DoesNotRequirePreAuth $false -UseDESKeyOnly $false -TrustedForDelegation $false -TrustedToAuthForDelegation $false -CannotChangePassword $false
             }
         }
         if (@($user.ServicePrincipalName).Count) { Write-LabWarning "AD user $name has SPNs ($(@($user.ServicePrincipalName) -join '; ')) - Kerberoastable; confirm it is a README service account with a strong password." }
