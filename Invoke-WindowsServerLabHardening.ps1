@@ -1670,6 +1670,13 @@ try {
     }
     foreach ($name in $script:Profile.DisableServiceNames) {
         if ($name -in $script:Profile.RequiredServiceNames) { continue }
+        # Never disable a service that an automatic or required service depends on
+        # (on a DC, DFS Namespace needs Remote Registry; disabling it breaks SYSVOL and Group Policy).
+        $svcObj = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($svcObj) {
+            $needs = @($svcObj.DependentServices | Where-Object { $_.StartType -eq 'Automatic' -or $_.Name -in $script:Profile.RequiredServiceNames } | ForEach-Object { $_.Name })
+            if ($needs.Count) { Write-LabWarning "Kept service $name because these services depend on it: $($needs -join ', ')."; continue }
+        }
         $service = Get-CimInstance Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
         if ($service -and $service.PathName -notmatch '(?i)ccsclient|cyberpatriot' -and $service.StartMode -ne 'Disabled') {
             Invoke-LabChange 'DisableService' $name 'Stop and disable unnecessary optional service' {
